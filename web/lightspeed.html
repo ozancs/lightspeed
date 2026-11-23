@@ -3698,6 +3698,16 @@ function glbFloat(root) {
   root.updateMatrixWorld(true);
   return root;
 }
+// The printer's web server sends no Cache-Control, so a browser can keep an old copy of this page (and through its
+// ?v= its old models) for hours, above all inside an iframe (Voyager), where a reload only re-checks the outer page.
+// When the module on this printer is a different version than this page, load the page again under ?v=<version>:
+// a new address the cache has never seen. Once per version, so a page and module that really differ do not loop.
+function staleReload(v) {
+  const mine = (window.Lightspeed && Lightspeed.VERSION) || '';
+  v = String(v || '').replace(/[^\w.+-]/g, '');
+  if (!v || !mine || v === mine) return;
+  try { const u = new URL(location.href); if (u.searchParams.get('v') === v) return; u.searchParams.set('v', v); location.replace(u.href); } catch (e) { /* stay */ }
+}
 const assetVer = () => { const sc = document.querySelector('script[src*="lightspeed_engine.js"]'), m = sc && /[?&]v=([^&]+)/.exec(sc.getAttribute('src')); return m ? '?v=' + m[1] : ''; };
 // load a printer model (kind 'M') or a toolhead ('TH') once: GLB + its json; a missing file falls back (procedural / stock)
 function cadAsset(kind, key) {
@@ -6333,6 +6343,7 @@ async function liveConnect(auto, o = {}) {
       // the page is served by this printer (no address, or the same host)
       const b = Preview.base();
       try { Live.here = b === '' || new URL(b).host === location.host; } catch (e) { Live.here = false; }
+      if (Live.here) staleReload(st.version);
       Preview.on = UI.prevOn !== false;
       if (!o.keep && !SA.keepBackup) await syncFromPrinter();
       if (!SA.keepBackup) await adoptPrinterLeds();
