@@ -686,7 +686,7 @@ dialog p { color:var(--dim); margin:0 0 16px; }
 <script src="third_party/OrbitControls.js?v=2"></script>
 <script src="third_party/GLTFLoader.js"></script>
 <script src="third_party/meshopt_decoder.js"></script>
-<script src="lightspeed_engine.js?v=0.2.3"></script>
+<script src="lightspeed_engine.js?v=0.2.4"></script>
 <script>
 'use strict';
 const LS = window.Lightspeed;
@@ -2820,15 +2820,24 @@ function stripErrors(s, i, strips = P.strips) {
   else if (strips.some((o, j) => j !== i && o.name === s.name)) e.name = t.e_dup;
   if (!(s.count >= 1 && s.count <= 500)) e.count = t.e_count;
   if (s.type === 'neopixel' || s.type === 'dotstar' || s.type === 'pin') {
-    if (!/^[A-Za-z0-9_-]+$/.test(s.chain)) e.chain = t.e_chain;  // Klipper section names may hold a dash
     const key = hwKey(s), h = P.hw[key];
+    // a section the page writes: plain names; an existing one: whatever printer.cfg calls it (no spaces)
+    if (!(h ? /^[A-Za-z0-9_-]+$/ : /^\S+$/).test(s.chain || '')) e.chain = t.e_chain;  // Klipper section names may hold a dash
     if (!h && !e.chain && Live.objects && syncedOwn().has(hwSection(key)) && !Object.keys(P.hw).includes(key)) e.chain = t.e_ownGone(hwSection(key));
+    else if (!h && !e.chain && Live.objects && !Live.objects.includes(hwSection(key))) e.chain = cm('e_notOnPrinter', `The printer has no [${hwSection(key)}]: Klipper would not start. Pick an existing one or use Create new.`, `Yazıcıda [${hwSection(key)}] yok: Klipper başlamaz. Mevcut olanlardan seçin ya da Yeni oluştur'u kullanın.`, hwSection(key));
+    if (s.type === 'pin' && !e.chain && strips.some((o, j) => j !== i && o.type === 'pin' && o.chain === s.chain)) e.chain = cm('e_pinShared', 'Another strip already uses this pin output: one strip per pin.', 'Bu pin çıkışını başka bir şerit kullanıyor: her pine bir şerit.');
     if (h) {
       const obj = hwSection(key);
       if (!e.chain && Live.objects && Live.objects.includes(obj) && !syncedOwn().has(obj)) e.chain = t.e_collide(obj);
       if (h.mcu && !ID_RE.test(h.mcu)) e.mcu = t.e_mcu;
+      else if (h.mcu && Live.objects && !Live.objects.includes('mcu ' + h.mcu)) e.mcu = cm('e_mcuMissing', `The printer has no [mcu ${h.mcu}].`, `Yazıcıda [mcu ${h.mcu}] yok.`, h.mcu);
       if (!PIN_RE.test(h.pin)) e.pin = t.e_pin;
       if (s.type === 'dotstar' && !PIN_RE.test(h.clock)) e.clock = t.e_pin;
+      // the pin is already taken in printer.cfg (Klipper stops with "pin used multiple times", or with
+      // duplicate_pin_override the LED data reaches a fan or heater)
+      const pinBusy = v => { const o = pinOthers(pinKey(v, h.mcu), obj.toLowerCase()); return o.length ? cm('e_pinBusy', `[${o[0]}] already uses this pin.`, `Bu pini [${o[0]}] zaten kullanıyor.`, o[0]) : ''; };
+      if (!e.pin) { const b = pinBusy(h.pin); if (b) e.pin = b; }
+      if (s.type === 'dotstar' && !e.clock) { const b = pinBusy(h.clock); if (b) e.clock = b; }
       if (s.type !== 'pin') {
         if (!(h.count >= 1 && h.count <= 500)) e.hwcount = t.e_chainCount;
         else if (s.first + s.count - 1 > h.count) e.range = t.e_rangeOver(h.count);
@@ -2837,6 +2846,7 @@ function stripErrors(s, i, strips = P.strips) {
   }
   if (s.type === 'wled') { if (!HOST_RE.test(s.ip)) e.ip = t.e_ip; if (!(s.start >= 0)) e.start = t.e_start; }
   if (s.type === 'esp_bridge' && !ID_RE.test(s.prefix)) e.prefix = t.e_prefix;
+  else if (s.type === 'esp_bridge' && strips.some((o, j) => j !== i && o.type === 'esp_bridge' && o.prefix === s.prefix)) e.prefix = cm('e_prefixDup', 'Another ESP strip uses this prefix.', 'Bu öneki başka bir ESP şeridi kullanıyor.');
   return e;
 }
 function groupError(g, i, p = P) {
@@ -3706,6 +3716,9 @@ function staleReload(v) {
   const mine = (window.Lightspeed && Lightspeed.VERSION) || '';
   v = String(v || '').replace(/[^\w.+-]/g, '');
   if (!v || !mine || v === mine) return;
+  // not in the middle of something: an open dialog, typed import text, a save or restart (the live poll tries again)
+  if ([...document.querySelectorAll('dialog')].some(d => d.open) || [...document.querySelectorAll('#cfgIn')].some(x => String(x.value || '').trim()) || SA.busy || AS.busy || Klip.busy || LeMig.busy) return;
+  try { clearTimeout(saveTimer); localStorage.setItem(KEY_P, JSON.stringify(P)); } catch (e) { /* storage off */ }
   try { const u = new URL(location.href); if (u.searchParams.get('v') === v) return; u.searchParams.set('v', v); location.replace(u.href); } catch (e) { /* stay */ }
 }
 const assetVer = () => { const sc = document.querySelector('script[src*="lightspeed_engine.js"]'), m = sc && /[?&]v=([^&]+)/.exec(sc.getAttribute('src')); return m ? '?v=' + m[1] : ''; };
@@ -5198,12 +5211,42 @@ const errKey = k => ERR_OF[k] || k;
 // printer objects of one kind, from Moonraker objects/list (null when not connected)
 // LED chains in the printer's config that no strip uses yet (added by hand to printer.cfg, or left from another
 // plugin) become strips by themselves; the page then shows Save & apply. A chain the user removed stays out.
+// Pins the printer's config already uses, from configfile.settings: "mcu:pin" -> [sections]. [duplicate_pin_override]
+// lets Klipper load a fan and an LED chain on the same pin; Lightspeed then streams LED data into the fan's MOSFET
+// (a part fan spinning at a few %), so a chain or a new section on such a pin is refused.
+function pinKey(v, mcu, alias) {
+  v = String(v ?? '').trim().replace(/^[\^!~\s]+/, '');
+  if (!v || /virtual_endstop|^z_virtual/i.test(v)) return '';
+  let m = mcu || 'mcu'; const i = v.indexOf(':');
+  if (i > 0) { m = v.slice(0, i).trim(); v = v.slice(i + 1).trim().replace(/^[\^!~\s]+/, ''); }
+  v = v.toLowerCase(); m = m.toLowerCase();
+  if (alias && alias[m + ':' + v]) return alias[m + ':' + v];
+  return m + ':' + v;
+}
+function usedPins(set) {
+  const alias = {}, used = new Map();
+  for (const [sec, o] of Object.entries(set || {})) if (/^board_pins\b/.test(sec) && o && typeof o.aliases === 'string') {
+    const m = (typeof o.mcu === 'string' ? o.mcu : 'mcu').split(',')[0].trim() || 'mcu';
+    for (const pr of o.aliases.split(',')) { const [a, b] = pr.split('='); if (a && b) { const k = pinKey(b, m); if (k) alias[m.toLowerCase() + ':' + a.trim().toLowerCase()] = k; } }
+  }
+  for (const [sec, o] of Object.entries(set || {})) {
+    if (!o || typeof o !== 'object' || /^(board_pins|duplicate_pin_override|lightspeed)\b/.test(sec)) continue;
+    for (const [k, v] of Object.entries(o)) {
+      if (!/pin/.test(k) || typeof v !== 'string') continue;
+      for (const one of v.split(',')) { const pk = pinKey(one, null, alias); if (pk) { if (!used.has(pk)) used.set(pk, []); used.get(pk).push(sec); } }
+    }
+  }
+  return used;
+}
+// the other sections on a pin ("own" = this chain's own section, lower case)
+const pinOthers = (pk, own) => (pk && Live.usedPins && Live.usedPins.get(pk) || []).filter(x => x !== own);
 async function adoptPrinterLeds() {
   if (!Live.objects) return;
   let set = null;
   try { const j = await Preview.req('/printer/objects/query?configfile=settings'); set = j.result.status.configfile.settings || null; } catch (e) { return; }
   Live.ledEffect = set ? Object.keys(set).filter(k => k.startsWith('led_effect ')).length : 0;
-  const ign = new Set(UI.ignoredChains || []), added = [];
+  Live.usedPins = set ? usedPins(set) : null;
+  const ign = new Set(UI.ignoredChains || []), added = [], clash = [];
   let resized = false;
   for (const s of P.strips) if (s.wholeChain && !P.hw[hwKey(s)]) {
     const count = Number(set?.[hwKey(s).toLowerCase()]?.chain_count || Live.status?.strips?.[s.name]?.count);
@@ -5214,10 +5257,14 @@ async function adoptPrinterLeds() {
     const [, type, chain] = m;
     if (ign.has(o) || P.strips.some(x => x.type === type && x.chain === chain)) continue;
     const cs = set && set[o.toLowerCase()], n = Math.max(1, Math.min(500, Math.round(+(cs && cs.chain_count) || 1)));
-    const nm = chain.toLowerCase().replace(/[^a-z0-9_]/g, '_'), name = nm && !P.strips.some(x => x.name === nm) && !(P.groups || []).some(g => g.name === nm) ? nm : uniqueName('strip');
+    // a chain on a pin a fan, heater or other output also uses: never drive it
+    const others = cs ? [cs.pin, cs.data_pin, cs.clock_pin].flatMap(v => pinOthers(pinKey(v), o.toLowerCase())) : [];
+    if (others.length) { clash.push(`[${o}] / [${others[0]}]`); continue; }
+    const nm = chain.toLowerCase().replace(/[^a-z0-9_]/g, '_'), name = nm && !RESERVED.includes(nm) && !P.strips.some(x => x.name === nm) && !(P.groups || []).some(g => g.name === nm) ? nm : uniqueName('strip');
     P.strips.push({ name, place: ['top_front'], spacing: 0, count: n, type, chain, first: 1, ip: '', start: 0, prefix: '', brightness: 1 });
     added.push(o);
   }
+  if (clash.length) toast(cm('pinClash', `Not added, its pin is also used by something else (LED data there makes a fan or heater twitch): ${clash.join(', ')}. Give the chain its own pin.`, `Eklenmedi, pini başka bir şey de kullanıyor (oradaki LED verisi fanı ya da ısıtıcıyı titretir): ${clash.join(', ')}. Zincire kendi pinini verin.`, clash.join(', ')));
   if (!added.length && !resized) return;
   changed({ leds: true });
   if (!added.length) return;
@@ -5250,7 +5297,7 @@ function stripCard(s, i) {
       const ctl = names ? pickSelect('chain', s.chain, names, made, id('chain')) : inp('chain', s.chain, pinT ? 'case_light' : 'hotend_rgb');
       rows += field('chain', pinT ? t.pinName : t.chain, ctl, t.existingHint(kind));
     } else {
-      const sharers = P.strips.filter((o, j) => j !== i && hwKey(o) === key).map(o => o.name);
+      const sharers = pinT ? [] : P.strips.filter((o, j) => j !== i && hwKey(o) === key).map(o => o.name);
       const mcus = Live.objects ? Live.objects.filter(o => /^mcu \S+$/.test(o)).map(o => o.slice(4)) : null;
       let mctl;
       if (mcus) {
@@ -6309,7 +6356,14 @@ async function syncFromPrinter() {
   let text;
   Live.cfgFile = null;
   try { text = await fetchText('/server/files/config/lightspeed.cfg'); } catch (e) { return; }
-  if (text === null) { Live.cfgFile = 'missing'; return; }
+  if (text === null) {
+    Live.cfgFile = 'missing';
+    if (Sync.text === null && cfgText() === cfgText(sanitizeProject(defaultProject()))) {
+      P.strips = []; P.hw = {}; gcHw(P);
+      for (const sc of Object.values(P.scenes || {})) for (const k of Object.keys(sc)) if (k !== 'all') delete sc[k];
+    }
+    return;
+  }
   const r = parseCfg(text);
   Live.cfgFile = r.errors.length ? 'invalid' : 'read';
   if (r.errors.length) { liveMsg(cm('cfgHasErrors', `The printer's lightspeed.cfg has errors; the page keeps its own project (see Config tab).`, 'Yazıcıdaki lightspeed.cfg hatalı; sayfa kendi projesini koruyor (Dosya sekmesine bakın).'), 'warn'); return; }
@@ -6382,7 +6436,7 @@ async function pollPrinter() {
       if (klipReady() && Live.status && !SIM.timer) {
         const j = await Preview.req('/printer/objects/query?lightspeed');
         const st = j && j.result && j.result.status && j.result.status.lightspeed;
-        if (st && Object.keys(st).length && Live.status && !Live.busy) { Live.status = st; followPrinter(); }
+        if (st && Object.keys(st).length && Live.status && !Live.busy) { Live.status = st; followPrinter(); if (Live.here) staleReload(st.version); }
       }
     } catch (e) { /* quiet: the next poll tries again */ }
     Poll.busy = false;

@@ -69,7 +69,7 @@ if [ -n "$PY" ] && [ -f "$CONFIG/$PRINTER_CFG" ]; then
         else
             echo "  Moving it into Lightspeed now:"
             echo "   - every effect becomes a Lightspeed scene with the same name, so your macros keep working unchanged"
-            echo "   - the [led_effect] sections are commented out, every changed file is backed up first (*.lightspeed-backup-*)"
+            echo "   - the [led_effect] sections are commented out, every changed file is backed up first (the tool lists where)"
             echo "   - if anything does not check out afterwards, all files are put back as they were"
             echo
             CODE=0
@@ -77,7 +77,9 @@ if [ -n "$PY" ] && [ -f "$CONFIG/$PRINTER_CFG" ]; then
             if [ "$CODE" = 0 ]; then
                 echo
                 echo "  Migrated. Check the strips and scenes on the page after the Klipper restart."
-                echo "  To undo: put back the *.lightspeed-backup-* files next to your configs."
+                echo "  To undo: put back the backup files listed above."
+            elif [ "$CODE" = 1 ]; then
+                echo "  Nothing Lightspeed can drive there (only [led] / pca LEDs): led_effect stays as it is."
             elif [ "$CODE" = 3 ]; then
                 MIGRATION_EXIT="$CODE"
                 echo "  Manual merge needed. The active printer configuration is unchanged."

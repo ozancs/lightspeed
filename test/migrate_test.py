@@ -1012,6 +1012,243 @@ def test_unsupported(real):
           % ('CAN' if real else 'can NOT yet'))
 
 
+######################################################################
+# Regression cases (one per bug the migration matrix found)
+######################################################################
+
+def neo_cfg(name, n):
+    return '[neopixel %s]\npin: PB0\nchain_count: %d\n' % (name, n)
+
+
+def effects_cfg(names, chain='n_leds', n=10):
+    """One static effect per name, each on its own LED of one chain, and a
+    macro that starts every one by its led_effect name."""
+    body = '[printer]\nkinematics: none\n\n' + neo_cfg(chain, n)
+    for k, nm in enumerate(names):
+        body += ('\n[led_effect %s]\nleds:\n    neopixel:%s (%d)\nlayers:\n'
+                 '    static 0 0 top (1,0,0)\n' % (nm, chain, k + 1))
+    body += '\n[gcode_macro NAMES]\ngcode:\n' + ''.join(
+        '    SET_LED_EFFECT EFFECT=%s\n' % nm.split()[0] for nm in names)
+    return {'printer.cfg': body}
+
+
+class _Scenes(object):
+    def __init__(self, names):
+        self.custom = dict((n, None) for n in names)
+
+
+def module_lookup(scene_names, effect):
+    """lightspeed.py's own SET_LED_EFFECT lookup (it lower-cases first)."""
+    return K.LS.Lightspeed._compat_scene(_Scenes(scene_names),
+                                         effect.strip().lower())
+
+
+def scene_of(mig):
+    return dict((e['call'], e['scene']['name']) for e in mig.effects
+                if e.get('scene'))
+
+
+def test_write_then_apply():
+    """Bug 1: a plain run's lightspeed.cfg is replaced by --apply."""
+    d = make_dir(CASE)
+    try:
+        code1, _ = run_tool('--config', d)
+        code2, out = run_tool('--config', d, '--apply')
+        check(code1 == 0 and code2 == 0 and not os.path.exists(
+            os.path.join(d, 'lightspeed.migrated.cfg')) and glob.glob(
+            os.path.join(d, 'lightspeed.cfg.lightspeed-backup-*')) and
+            run_tool('--config', d, '--detect')[0] == 1,
+            'plain run then --apply: its own lightspeed.cfg is replaced '
+            '(backed up) and the config switched over')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_template_palette_and_crash_code():
+    """Bug 2: a template palette maps to a fallback, any crash exits 2."""
+    files = {'printer.cfg': '[printer]\nkinematics: none\n\n' +
+             neo_cfg('t', 3) + '\n[led_effect tmpl]\nrecalculate: true\n'
+             'leds:\n    neopixel:t\nlayers:\n'
+             '    static 0 0 top ({params.R|float},0,0)\n'}
+    d = make_dir(files)
+    real = M.Migration
+    try:
+        check(run_tool('--config', d, '--detect')[0] == 0 and
+              run_tool('--config', d, '--apply')[0] == 0,
+              'template palette without default: --detect 0, --apply 0')
+
+        def boom(*a, **k):
+            raise RuntimeError('simulated bug')
+        M.Migration = boom
+        code, out = run_tool('--config', d, '--detect')
+        check(code == 2 and 'simulated bug' in out,
+              'an unexpected exception exits 2 (not 1 = no led_effect)')
+    finally:
+        M.Migration = real
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_cross_file_override():
+    """Bug 3: later sections override options like Klipper does."""
+    d = make_dir({
+        'printer.cfg': '[printer]\nkinematics: none\n[include leds.cfg]\n'
+        '[neopixel t]\nchain_count: 10\n\n[led_effect glow]\n'
+        'autostart: true\n',
+        'leds.cfg': neo_cfg('t', 3) + '\n[led_effect glow]\nleds:\n'
+        '    neopixel:t\nlayers:\n    breathing 3 1 top (0,0,1)\n'})
+    try:
+        mig = M.Migration(d)
+        idle = [k for k, _, _ in mig.builtin.get('idle', [])
+                if k != 'off']
+        check(len(mig.effects) == 1 and mig.chains['neopixel t'] == 10 and
+              len(mig.strips) == 1 and len(mig.strips[0]['leds']) == 10 and
+              len(idle) == 1 and mig.builtin['idle'][0][1] != 'off' and
+              run_tool('--config', d, '--apply')[0] == 0,
+              'cross-file overrides: chain_count 10 and autostart of the '
+              'later sections are used, one effect')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_scene_names_module_lookup():
+    """Bug 4: every old name finds its own scene through lightspeed.py."""
+    names = ['sb--logo', '-logo', 'ring.', '_under', u'ışık',
+             u'größe', 'my effect']
+    d = make_dir(effects_cfg(names))
+    try:
+        mig = M.Migration(d)
+        sc = scene_of(mig)
+        bad = [c for c, s in sc.items()
+               if module_lookup(sc.values(), c) != s]
+        check(len(sc) == len(names) and not bad and not mig.manual and
+              run_tool('--config', d, '--apply')[0] == 0,
+              'odd led_effect names: lightspeed.py finds each one\'s own '
+              'scene %s' % (bad or ''))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_scene_name_collisions():
+    """Bug 5: names lightspeed.py cannot tell apart are FIX BY HAND, and
+    the name the report gives finds the right scene."""
+    names = ['Logo', 'logo', 'a-b', 'a_b', 'heating', 'heating_fx']
+    d = make_dir(effects_cfg(names))
+    try:
+        mig = M.Migration(d)
+        sc = scene_of(mig)
+        wrong = [c for c, s in sc.items()
+                 if module_lookup(sc.values(), c) != s]
+        told = [c for c in wrong if any(
+            "is scene '%s'" % sc[c] in m and 'EFFECT=%s' % c in m
+            for m in mig.manual) and module_lookup(sc.values(), sc[c])
+            == sc[c]]
+        check(len(sc) == len(names) and len(set(sc.values())) == len(names)
+              and len(wrong) == 3 and told == wrong,
+              'colliding led_effect names: each collision is a FIX BY '
+              'HAND item with a name that works (%s)' % wrong)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_reserved_names():
+    """Bug 6: hold / trigger / priority / all never become names."""
+    d = make_dir(effects_cfg(['hold', 'trigger', 'priority', 'all']))
+    try:
+        code, out = run_tool('--config', d, '--apply')
+        cp = klipper_read(os.path.join(d, 'printer.cfg'))
+        bad = [s for s in cp.sections() if s.startswith('lightspeed ') and
+               s.split()[-1] in M.RESERVED]
+        keys = [k for s in cp.sections() if s.startswith('lightspeed scene')
+                for k in cp.options(s) if k in M.RESERVED and
+                k != 'trigger']
+        check(code == 0 and not bad and not keys,
+              'effects named hold/trigger/priority/all migrate %s' % (
+                  bad + keys or out.strip().splitlines()[-1:]))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_only_unsupported_chain():
+    """Bug 7: nothing Lightspeed can drive -> exit 1, nothing written."""
+    d = make_dir({'printer.cfg': '[printer]\nkinematics: none\n\n'
+                  '[led case_light]\nwhite_pin: PA5\n\n[led_effect case_on]\n'
+                  'leds:\n    led:case_light\nlayers:\n'
+                  '    static 0 0 top (1,1,1)\n'})
+    try:
+        before = snapshot(d)
+        code, out = run_tool('--config', d, '--apply')
+        dry = run_tool('--config', d, '--dry-run')[0]
+        check(code == 1 and dry == 1 and 'Nothing Lightspeed can drive' in out
+              and snapshot(d) == before,
+              'only unsupported chains: exit 1, nothing written')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_backup_not_included():
+    """Bug 8: a backup an [include leds/*] would load goes elsewhere."""
+    sb = SB['stealthburner_leds.cfg']
+    files = {'printer.cfg': '[printer]\nkinematics: none\n[include leds/*]\n',
+             'leds/sb': sb}
+    d = make_dir(files)
+    try:
+        real = M.check_after
+        M.check_after = lambda *a: ['simulated failure']
+        try:
+            before = snapshot(d)
+            code, _ = run_tool('--config', d, '--apply')
+        finally:
+            M.check_after = real
+        check(code == 2 and snapshot(d) == before and not os.path.exists(
+            os.path.join(d, 'lightspeed-backups')),
+            'backup folder: a rollback leaves no lightspeed-backups/')
+        code, out = run_tool('--config', d, '--apply')
+        bks = re.findall(r'backup: (\S+)', out)
+        sbk = [b for b in bks if b.replace(os.sep, '/').startswith(
+            'lightspeed-backups/leds/sb.lightspeed-backup-')]
+        check(code == 0 and len(sbk) == 1 and M.read_file(
+            os.path.join(d, sbk[0])) == sb and
+            run_tool('--config', d, '--detect')[0] == 1,
+            'extensionless include glob: backup in lightspeed-backups/leds/, '
+            'byte-exact, migration done')
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_interrupt_rolls_back():
+    """Bug 9: Ctrl-C during --apply puts every file back."""
+    d = make_dir(SB)
+    real = M.atomic_write
+    calls = [0]
+
+    def write(path, text):
+        calls[0] += 1
+        if calls[0] == 3:
+            raise KeyboardInterrupt()
+        real(path, text)
+    try:
+        before = snapshot(d)
+        M.atomic_write = write
+        raised = False
+        try:
+            run_tool('--config', d, '--apply')
+        except KeyboardInterrupt:
+            raised = True
+        check(raised and calls[0] == 3 and snapshot(d) == before,
+              'KeyboardInterrupt: rolled back byte-exact and re-raised')
+    finally:
+        M.atomic_write = real
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_palette_without_parentheses():
+    """Bug 10: 'static 0 0 top 0,0,1' keeps its colour."""
+    m = M.map_effect({'layers': 'static 0 0 top 0,0,1'}, 3)
+    check(M.parse_palette('0,0,1') == [(0.0, 0.0, 1.0)] and
+          'color=0000ff' in m['spec'],
+          'palette without parentheses keeps its colour (%s)' % m['spec'])
+
+
 def main():
     real = M.lightspeed_supports_scenes()
     test_unsupported(real)
@@ -1031,6 +1268,16 @@ def main():
     test_rollback()
     test_no_led_effect()
     test_moonraker()
+    test_write_then_apply()
+    test_template_palette_and_crash_code()
+    test_cross_file_override()
+    test_scene_names_module_lookup()
+    test_scene_name_collisions()
+    test_reserved_names()
+    test_only_unsupported_chain()
+    test_backup_not_included()
+    test_interrupt_rolls_back()
+    test_palette_without_parentheses()
     for s in sorted(SKIPPED):
         print('SKIP  ' + s)
     print('\n%d failures' % len(failures))

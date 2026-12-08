@@ -18,12 +18,16 @@ sections and writes a lightspeed.cfg:
         out the [led_effect] sections (and an include of a file that holds
         nothing else) and add [include lightspeed.cfg] to printer.cfg
 
-Every changed file is backed up as <file>.lightspeed-backup-<time> first.
+Every changed file is backed up as <file>.lightspeed-backup-<time> first
+(in lightspeed-backups/ of the config folder instead when an [include]
+pattern such as [include leds/*] would load the backup next to the file).
 After --apply the whole config is read again the way Klipper reads it; on
-any problem every file is put back from its backup.
+any problem (or Ctrl-C) every file is put back from its backup.
 
-Exit codes: 0 done, 1 nothing to do (--detect: no led_effect found),
-2 error, 3 --apply needs a manual merge (only a separate draft was written).
+Exit codes: 0 done, 1 nothing to do (--detect: no led_effect found;
+otherwise no led_effect, or none on a chain Lightspeed can drive: nothing
+written), 2 error, 3 --apply needs a manual merge (only a separate draft
+was written).
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
@@ -51,6 +55,11 @@ except ImportError:  # pragma: no cover
     sys.exit(2)
 
 MARK = '[lightspeed]'
+# first line of every lightspeed.cfg this tool writes
+HEADER = ('# Lightspeed config made from led_effect by '
+          'tools/migrate_led_effect.py')
+# where a backup goes when one next to its file would match an [include]
+BACKUP_DIRS = ('lightspeed-backups', '.lightspeed-backups')
 SECTCRE = configparser.RawConfigParser.SECTCRE
 REF_RE = re.compile(r'''printer\s*\[\s*['"]led_effect\b''', re.I)
 SET_RE = re.compile(r'\bSET_LED_EFFECT\b([^\n]*)', re.I)
@@ -284,8 +293,15 @@ def _clamp(v, lo, hi):
 
 
 def parse_palette(text):
+    """'(1,0,0),(0,0,1)' -> colours; raises ValueError on non-numbers.
+    Like led_effect, a palette without parentheses ('0,0,1') is one
+    colour."""
     out = []
-    for grp in re.findall(r'\(([^()]*)\)', text):
+    groups = re.findall(r'\(([^()]*)\)', text)
+    if not groups and '(' not in text and ')' not in text and \
+            text.strip().strip(','):
+        groups = [text.strip().strip(',')]
+    for grp in groups:
         vals = [float(x) for x in grp.split(',') if x.strip()]
         if not vals:
             continue
@@ -514,8 +530,18 @@ def map_effect(opts, n):
 
 
 def fallback_spec(opts):
-    """A solid in the effect's first colour, so its scene still exists."""
-    pal = parse_palette(opts.get('layers', ''))
+    """A solid in the effect's first colour, so its scene still exists
+    (white when that colour cannot be read, e.g. a template)."""
+    pal = []
+    for line in detemplate(opts.get('layers', '')).split('\n'):
+        parms = line.split()
+        if len(parms) < 5:
+            continue
+        try:
+            pal = parse_palette(''.join(parms[4:]))
+        except ValueError:
+            pal = []
+        break
     return make_spec('solid', {'color': hexc(pal[0]) if pal else 'ffffff'})
 
 
@@ -570,6 +596,32 @@ def guess_place(names):
 
 def clean_name(name):
     return re.sub(r'[^a-z0-9_]+', '_', name.lower()).strip('_')
+
+
+# lightspeed.py: strip, group and scene names that are option keys of a
+# scene section or mean "every strip"
+RESERVED = ('all', 'trigger', 'priority', 'hold')
+
+
+def compat_candidates(name):
+    """The names lightspeed.py's _compat_scene tries, in order, for
+    SET_LED_EFFECT EFFECT=<name> (it lower-cases the value first)."""
+    name = name.strip().lower()
+    clean = re.sub(r'[^a-z0-9_]', '_', name)
+    return [name, clean, name + '_fx', clean + '_fx']
+
+
+def compat_lookup(name, scenes):
+    """lightspeed.py _compat_scene: the custom scene EFFECT=<name> finds."""
+    for cand in compat_candidates(name):
+        if cand in scenes:
+            return cand
+    return None
+
+
+def scene_name_ok(name):
+    return bool(NAME_RE.match(name)) and name not in RESERVED and \
+        name not in engine.STATES
 
 
 def unique(name, used):
@@ -638,18 +690,31 @@ class Migration(object):
             self._map()
 
     def _collect(self):
+        # Option values come from the merged parser (Klipper's include
+        # order: a later section of the same name overrides options of an
+        # earlier one); the per-file locations are only used to comment
+        # the sections out and to quote them.
+        locs = {}
         for cf in self.files:
             for it in cf.sections():
-                parts = it['name'].split()
-                kind = parts[0].lower()
-                if kind in CHAIN_KINDS and len(parts) == 2:
-                    self.chains[it['name']] = max(
-                        1, int(_num(it['options'].get('chain_count'), 1)))
-                if kind == 'led_effect':
-                    self.effects.append({
-                        'name': ' '.join(parts[1:]), 'file': cf, 'item': it,
-                        'options': it['options'], 'targets': []})
-        names = set(e['name'].lower() for e in self.effects)
+                locs.setdefault(it['name'], []).append((cf, it))
+        for sec in self.cp.sections():
+            parts = sec.split()
+            if not parts:
+                continue
+            key = ' '.join(parts)
+            kind = parts[0].lower()
+            opts = dict(self.cp.items(sec))
+            if kind in CHAIN_KINDS and len(parts) == 2:
+                self.chains[key] = max(
+                    1, int(_num(opts.get('chain_count'), 1)))
+            if kind == 'led_effect' and len(parts) > 1:
+                # led_effect registers the effect as split()[1]
+                self.effects.append({
+                    'name': ' '.join(parts[1:]), 'call': parts[1],
+                    'locs': locs.get(key, []), 'options': opts,
+                    'targets': []})
+        names = set(e['call'].lower() for e in self.effects)
         for cf in self.files:
             for it in cf.sections():
                 if it['name'].split()[0].lower() == 'led_effect':
@@ -741,7 +806,7 @@ class Migration(object):
         self._build_strips(live)
         self._build_scenes(live)
         for eff, why in self.unplaced:
-            for sec in sorted(set(self.calls.get(eff['name'].lower(), []))):
+            for sec in sorted(set(self.calls.get(eff['call'].lower(), []))):
                 self.manual.append(
                     "[%s] starts led_effect '%s', which gets no scene (%s): "
                     "remove that SET_LED_EFFECT or add the scene by hand"
@@ -767,7 +832,7 @@ class Migration(object):
                 order.append(g)
             groups[g].append(t[1])
         by_id = dict((e['id'], e) for e in live)
-        used = set(['all'])
+        used = set(RESERVED)
         for chain, ids in order:
             leds = groups[(chain, ids)]
             effs = [by_id[i] for i in ids]
@@ -796,8 +861,8 @@ class Migration(object):
                 name += '_' + leds_text(leds).replace(',', '_') \
                     .replace('-', '_')
         name = clean_name(name) or 'strip'
-        if name == 'all':
-            name = 'all_leds'
+        if name in RESERVED:
+            name += '_leds'
         return unique(name, used)
 
     def _key_for(self, eff):
@@ -837,30 +902,53 @@ class Migration(object):
         self.groups.append({'name': gname, 'strips': names})
         return gname, 0, notes
 
+    def _scene_names(self, live):
+        """Scene names chosen so that lightspeed.py's _compat_scene finds
+        each effect's own scene from SET_LED_EFFECT EFFECT=<old name>; what
+        it cannot find (or finds the wrong scene for) is a FIX BY HAND."""
+        used = set(engine.STATES) | set(RESERVED)
+        names = {}
+        # rank by rank: an exact old name first, then the cleaned name, then
+        # the '_fx' forms, so no scene takes an earlier lookup of another
+        for rank in range(4):
+            for eff in live:
+                if eff['id'] in names:
+                    continue
+                cand = compat_candidates(eff['call'])[rank]
+                if scene_name_ok(cand) and cand not in used:
+                    used.add(cand)
+                    names[eff['id']] = cand
+        for eff in live:
+            if eff['id'] not in names:
+                names[eff['id']] = unique(clean_name(eff['call']) or 'effect',
+                                          used)
+        by_name = dict((names[e['id']], e) for e in live)
+        for eff in live:
+            name = names[eff['id']]
+            found = compat_lookup(eff['call'], by_name)
+            if found == name:
+                continue
+            if found is None:
+                why = 'finds no scene'
+            else:
+                why = "would start scene '%s' (led_effect '%s')" % (
+                    found, by_name[found]['name'])
+            self.manual.append(
+                "led_effect '%s' is scene '%s': SET_LED_EFFECT EFFECT=%s %s "
+                "in Lightspeed; change EFFECT=%s in your macros to EFFECT=%s"
+                % (eff['name'], name, eff['call'], why, eff['call'], name))
+        return names
+
     def _build_scenes(self, live):
-        used = set(engine.STATES) | set(['all'])
+        names = self._scene_names(live)
         for eff in live:
             key, rev, notes = self._key_for(eff)
             spec = eff['map']['spec']
             if rev:
                 spec = re.sub(r'\s*\breverse=\d', '', spec) + (
                     '' if 'reverse=1' in eff['map']['spec'] else ' reverse=1')
-            want = clean_name(eff['name']) or 'effect'
-            name = want
-            if want in used:
-                name = unique(want + '_fx', used)
-            else:
-                used.add(want)
-            # Lightspeed finds a scene from SET_LED_EFFECT EFFECT=<old name>
-            # case-blind, with its name rules applied and with '_fx' added,
-            # so only other renames (a clash between two cleaned names) need
-            # the macros changed
-            if name not in (want, want + '_fx'):
-                self.manual.append(
-                    "led_effect '%s' is called scene '%s' (Lightspeed name "
-                    "rules): change SET_LED_EFFECT EFFECT=%s in your macros "
-                    "to EFFECT=%s" % (eff['name'], name, eff['name'], name))
-            eff['scene'] = {'name': name, 'key': key, 'spec': spec,
+            eff['scene'] = {'name': names[eff['id']], 'key': key,
+                            'spec': spec,
                             'notes': eff['map']['notes'] + notes}
             self.scenes.append(eff['scene'])
         # built-in scenes: autostart -> idle, run_on_error -> error
@@ -873,6 +961,24 @@ class Migration(object):
                     continue
                 mine = set(eff['targets'])
                 if mine & covered:
+                    # led_effect runs both: keep this one on its whole
+                    # strips that no earlier effect lights
+                    part = [s for s in self.strips
+                            if all((s['chain'], i) in mine and
+                                   (s['chain'], i) not in covered
+                                   for i in s['leds'])]
+                    for s in part:
+                        covered |= set((s['chain'], i) for i in s['leds'])
+                        lines.append((s['name'], eff['scene']['spec'],
+                                      'from %s (%s), on the LEDs no earlier '
+                                      'one lights' % (eff['name'], opt)))
+                    if part:
+                        self.warnings.append(
+                            "%s: led_effect '%s' (%s) overlaps an earlier "
+                            "one; it runs only on %s there" % (
+                                state, eff['name'], opt,
+                                ', '.join(s['name'] for s in part)))
+                        continue
                     self.warnings.append(
                         "%s: led_effect '%s' (%s) overlaps an earlier one; "
                         "it stays a command scene only" % (state, eff['name'],
@@ -887,12 +993,12 @@ class Migration(object):
                 if not any((s['chain'], i) in covered for i in s['leds']):
                     lines.append((s['name'], 'off',
                                   'no %s effect on this strip' % opt))
-            self.builtin[state] = lines
+            if lines:              # no strips at all: no scene to write
+                self.builtin[state] = lines
 
     # ------------------------------------------------------------ output
     def config_text(self, stamp, global_section=None):
-        out = ['# Lightspeed config made from led_effect by '
-               'tools/migrate_led_effect.py (%s)' % stamp,
+        out = ['%s (%s)' % (HEADER, stamp),
                '# Every led_effect is a scene below with "trigger: command": '
                'SET_LED_EFFECT EFFECT=<name>',
                '# and STOP_LED_EFFECTS in your macros keep working. Check it '
@@ -936,8 +1042,9 @@ class Migration(object):
                        'migrated as they were (original text) ----')
             for eff, why in rest:
                 out += ['#', '# %s: %s' % (eff['name'], why)]
-                for line in eff['file'].section_text(eff['item']).split('\n'):
-                    out.append(('# ' + line.rstrip('\r')).rstrip())
+                for cf, it in eff['locs']:
+                    for line in cf.section_text(it).split('\n'):
+                        out.append(('# ' + line.rstrip('\r')).rstrip())
             out.append('')
         return '\n'.join(out)
 
@@ -969,7 +1076,7 @@ class Migration(object):
                 r.append('  %-22s %-10s %s: %s' % (sc['name'],
                                                    e['map']['layer'],
                                                    sc['key'], sc['spec']))
-                calls = sorted(set(self.calls.get(e['name'].lower(), [])))
+                calls = sorted(set(self.calls.get(e['call'].lower(), [])))
                 if calls:
                     r.append('  %-22s started in: %s' % ('', ', '.join(
                         '[%s]' % c for c in calls)))
@@ -1027,7 +1134,7 @@ def validate_lightspeed(cp, chains):
             errs.append('bad section [%s]' % sec)
             continue
         name = parts[2]
-        if not NAME_RE.match(name) or name == 'all':
+        if not NAME_RE.match(name) or name in RESERVED:
             errs.append('bad name in [%s]' % sec)
         opts = dict(cp.items(sec))
         if parts[1] == 'strip':
@@ -1376,6 +1483,13 @@ def choose_target(mig, force):
             cp = None
         if cp is not None and cp.sections() == ['lightspeed']:
             return cfg, True, original.rstrip('\r\n')
+        # this tool's own earlier result (a run without --apply) that the
+        # config does not load yet: replaced (run() backs it up first),
+        # its global [lightspeed] settings kept
+        if cp is not None and original.lstrip('﻿').startswith(HEADER) \
+                and not included_path(mig, cfg) and all(
+                    s.split()[0] == 'lightspeed' for s in cp.sections()):
+            return cfg, True, global_settings(cp)
         if force and cp is not None and cp.sections() and all(
                 s.split()[0] == 'lightspeed' for s in cp.sections()):
             return cfg, True, global_settings(cp)
@@ -1387,21 +1501,56 @@ def choose_target(mig, force):
                        'use --dry-run on a separate copy of the configuration')
 
 
-def back_up(path, stamp):
-    base = '%s.lightspeed-backup-%s' % (path, stamp)
+def glob_match(pattern, path):
+    """True when glob.glob(pattern), as Klipper runs it for an [include],
+    would list path (which need not exist yet)."""
+    pat = os.path.normpath(os.path.abspath(pattern)).split(os.sep)
+    parts = os.path.normpath(os.path.abspath(path)).split(os.sep)
+    if len(pat) != len(parts):
+        return False
+    for p, q in zip(pat, parts):
+        if glob.has_magic(p):
+            # glob skips hidden names unless the pattern starts with '.'
+            if q.startswith('.') and not p.startswith('.'):
+                return False
+            if not fnmatch.fnmatch(q, p):
+                return False
+        elif os.path.normcase(p) != os.path.normcase(q):
+            return False
+    return True
+
+
+def include_patterns(mig):
+    return [os.path.join(os.path.dirname(cf.path), it['name'].strip())
+            for cf in mig.files for it in cf.items
+            if it['kind'] == 'include']
+
+
+def back_up(path, stamp, folder=None, avoid=None):
+    """Copies path to <path>.lightspeed-backup-<stamp>[-n] (into folder
+    when given), skipping names avoid(name) refuses. -> backup path."""
+    if folder:
+        base = os.path.join(folder, '%s.lightspeed-backup-%s'
+                            % (os.path.basename(path), stamp))
+    else:
+        base = '%s.lightspeed-backup-%s' % (path, stamp)
     backup = base
     suffix = 0
     while True:
-        try:
-            with open(backup, 'xb'):
+        if avoid is None or not avoid(backup):
+            try:
+                with open(backup, 'xb'):
+                    pass
+                break
+            except FileExistsError:
                 pass
-            break
-        except FileExistsError:
-            suffix += 1
-            backup = '%s-%d' % (base, suffix)
+        suffix += 1
+        if suffix > 999:
+            raise MigrateError('no free backup name for %s' % path)
+        backup = '%s-%d' % (base, suffix)
     try:
         shutil.copy2(path, backup)
-    except Exception:
+    except BaseException:
         os.remove(backup)
         raise
     return backup
@@ -1434,6 +1583,13 @@ def run(args):
     if not mig.effects:
         print('No [led_effect] sections found in %s or its includes. Nothing '
               'to do.' % mig.printer_cfg)
+        return 1
+    if not mig.scenes:
+        print(mig.report())
+        print('\nNothing Lightspeed can drive: none of the led_effect '
+              'sections lights a neopixel/dotstar chain Lightspeed can run '
+              '(see "Not migrated" above). Nothing was written; led_effect '
+              'stays as it is.')
         return 1
     target, is_main, global_section = choose_target(mig, args.force)
     if args.apply and not is_main:
@@ -1479,6 +1635,37 @@ def run(args):
         return 0
 
     backups = []      # (path, backup or None when the file is new)
+    made_dirs = []    # backup folders this run created
+    patterns = include_patterns(mig)
+
+    def loaded(p):
+        return any(glob_match(pat, p) for pat in patterns)
+
+    def keep(path):
+        # next to the file, unless an [include] glob would load it there
+        if not loaded('%s.lightspeed-backup-%s' % (path, stamp)):
+            return back_up(path, stamp)
+        # else in lightspeed-backups/<same sub folder as the file>/
+        rel = os.path.relpath(os.path.dirname(path), mig.config_dir)
+        if rel == os.curdir or rel.split(os.sep)[0] == os.pardir:
+            rel = ''
+        for name in BACKUP_DIRS:
+            folder = os.path.join(mig.config_dir, name, rel)
+            if loaded(os.path.join(folder, '%s.lightspeed-backup-%s'
+                                   % (os.path.basename(path), stamp))):
+                continue
+            todo = []
+            d = os.path.normpath(folder)
+            while not os.path.isdir(d):
+                todo.append(d)
+                d = os.path.dirname(d)
+            for d in reversed(todo):
+                os.mkdir(d)
+                made_dirs.append(d)
+            return back_up(path, stamp, folder=folder, avoid=loaded)
+        raise MigrateError('every place for a backup of %s is loaded by an '
+                           '[include]' % path)
+
     try:
         if ed:
             for cf in ed.changed_files():
@@ -1486,21 +1673,21 @@ def run(args):
                     raise MigrateError('%s is a link or read-only; edit it by '
                                        'hand' % cf.path)
         if os.path.exists(target):
-            b = back_up(target, stamp)
+            b = keep(target)
             backups.append((target, b))
         else:
             backups.append((target, None))
         atomic_write(target, text + '\n')
         if ed:
             for cf in ed.changed_files():
-                b = back_up(cf.path, stamp)
+                b = keep(cf.path)
                 backups.append((cf.path, b))
                 atomic_write(cf.path, ed.new_text(cf))
             errs = check_after(mig.cp, mig.printer_cfg, mig.chains, expected)
             if errs:
                 raise MigrateError('check after editing failed: ' +
                                    '; '.join(errs))
-    except Exception as e:
+    except BaseException as e:      # Ctrl-C too: put everything back
         failures = []
         for path, b in reversed(backups):
             try:
@@ -1512,18 +1699,30 @@ def run(args):
                     os.remove(b)
             except OSError as err:
                 failures.append('%s (backup: %s): %s' % (path, b, err))
-        print('\nERROR: %s' % e)
+        for folder in reversed(made_dirs):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
+        print('\nERROR: %s' % (e if isinstance(e, Exception) else
+                                'interrupted (%s)' % type(e).__name__))
         if failures:
             print('Rollback incomplete; check these files manually:\n' +
                   '\n'.join(failures))
         else:
             print('Every file was put back as it was. Nothing changed.')
+        if not isinstance(e, Exception):
+            raise
         return 2
 
     print('\nWrote %s' % target)
     for path, b in backups:
         if b:
             print('  backup: %s' % os.path.relpath(b, mig.config_dir))
+    if any(b and os.path.relpath(b, mig.config_dir).split(os.sep)[0] in
+           BACKUP_DIRS for _, b in backups):
+        print('  (backups are in %s/ because an [include] pattern would load '
+              'them next to their files)' % ' or '.join(BACKUP_DIRS))
     if ed:
         print('Changed %d line(s) in: %s' % (ed.edited_lines, ', '.join(
             sorted(set(os.path.relpath(p, mig.config_dir)
@@ -1587,6 +1786,10 @@ def main(argv=None):
     except MigrateError as e:
         print('ERROR: %s' % e)
         print('Nothing was changed.')
+        return 2
+    except Exception as e:      # a bug: never report it as "no led_effect"
+        print('ERROR: unexpected %s: %s (a bug, please report it)'
+              % (type(e).__name__, e))
         return 2
 
 

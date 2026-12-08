@@ -620,6 +620,9 @@ class WledOutput(Output):
 
     def connect(self):
         self.close()
+        # long strips: fewer frames, so rendering stays light on the host
+        n = sum(int(getattr(st, 'count', 0) or 0) for st in self.strips)
+        self.fps = engine.NET_FPS if n <= 600 else             max(10., engine.NET_FPS * 600. / n)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setblocking(False)
         if re.match(r'^\d+\.\d+\.\d+\.\d+$', self.host):
@@ -816,6 +819,8 @@ class PinOutput(Output):
         self.scale = 1.
         self.last_value = None
         self.snapshot_done = None
+        self.peak = 0.
+        self.peak_time = None
 
     def connect(self):
         printer = self.light.printer
@@ -841,7 +846,20 @@ class PinOutput(Output):
         if self.is_pwm:
             value = round(engine.GAMMA[engine.to_byte(lum)] / 255. * 20.) / 20.
         else:
-            value = 1. if lum >= 0.25 else 0.
+            # an on/off light follows the scene's brightness, not each frame:
+            # hold the peak (half-life 3 s) and switch with hysteresis
+            # (a blink is meant to switch: it goes straight through)
+            spec = self.light.current_specs.get(strip)
+            if spec is not None and spec[0] == 'blink':
+                self.peak = lum
+            elif self.peak_time is not None:
+                self.peak *= 0.5 ** (max(0., eventtime - self.peak_time) / 3.)
+            self.peak_time = eventtime
+            self.peak = max(self.peak, lum)
+            if self.last_value == 1.:
+                value = 1. if self.peak >= 0.12 else 0.
+            else:
+                value = 1. if self.peak >= 0.25 else 0.
         if value == self.last_value:
             return
         self.last_value = value
@@ -852,8 +870,16 @@ class PinOutput(Output):
         else:
             script = "SET_PIN PIN=%s VALUE=%.3f" % (self.target,
                                                      value * self.scale)
-            self.light.reactor.register_callback(
-                lambda et: self.light.gcode.run_script(script))
+            light = self.light
+
+            def run(et):
+                if light.shutdown:
+                    return
+                try:
+                    light.gcode.run_script(script)
+                except Exception:
+                    logging.exception("lightspeed: %s failed", script)
+            light.reactor.register_callback(run)
         self.sent_bytes += 1
         self.ok()
 
@@ -911,6 +937,9 @@ class Strip(object):
                                    % (self.name,))
             self.count = config.getint('count', minval=1, maxval=4096)
             self.start = config.getint('start', 0, minval=0, maxval=65535)
+            if self.start + self.count > 65536:
+                raise config.error("lightspeed strip %s: start + count must "
+                                   "be 65536 or less" % (self.name,))
         else:
             # esp_bridge, pin: how many LEDs the page draws
             self.count = config.getint('count', 1, minval=1, maxval=4096)
@@ -1019,6 +1048,8 @@ class Lightspeed(object):
         self.gcode = self.printer.lookup_object('gcode')
         self.brightness = config.getfloat('brightness', 0.6, minval=0.,
                                           maxval=1.)
+        if not math.isfinite(self.brightness):
+            raise config.error("lightspeed: brightness must be 0..1")
         self.model = config.get('model', '')
         self.size = config.get('size', '')
         # Commands of the user's own that stream sensor data (eddy, IMU...)
@@ -1356,6 +1387,8 @@ class Lightspeed(object):
                 continue
             old = None
             try:
+                wnr = name in getattr(g, 'base_gcode_handlers', {})
+                kw = {'when_not_ready': True} if wnr else {}
                 old = g.register_command(name, None)
                 if old is None:
                     continue
@@ -1371,7 +1404,7 @@ class Lightspeed(object):
                         return old(gcmd)
                     finally:
                         self._cmd_end(kind)
-                g.register_command(name, wrapper, desc=desc)
+                g.register_command(name, wrapper, desc=desc, **kw)
                 g._lightspeed_wrapped.add(name)
             except Exception:
                 # Never lose the command: put the original back
@@ -1379,7 +1412,7 @@ class Lightspeed(object):
                 if old is not None:
                     try:
                         g.register_command(name, None)
-                        g.register_command(name, old, desc=desc)
+                        g.register_command(name, old, desc=desc, **kw)
                     except Exception:
                         logging.exception("lightspeed: restoring %s", name)
 
@@ -1400,6 +1433,8 @@ class Lightspeed(object):
             old = None
             desc = None
             try:
+                wnr = name in getattr(g, 'base_gcode_handlers', {})
+                kw = {'when_not_ready': True} if wnr else {}
                 old = g.register_command(name, None)
                 if old is None:
                     self.notify("Lightspeed: scene '%s': no G-code command "
@@ -1414,14 +1449,14 @@ class Lightspeed(object):
                         old(gcmd)
                     finally:
                         self._macro_end(scs)
-                g.register_command(name, wrapper, desc=desc)
+                g.register_command(name, wrapper, desc=desc, **kw)
                 g._lightspeed_scene_wrapped.add(name)
             except Exception:
                 logging.exception("lightspeed: could not watch %s", name)
                 if old is not None:
                     try:
                         g.register_command(name, None)
-                        g.register_command(name, old, desc=desc)
+                        g.register_command(name, old, desc=desc, **kw)
                     except Exception:
                         logging.exception("lightspeed: restoring %s", name)
 
@@ -1455,10 +1490,10 @@ class Lightspeed(object):
             out.close()
 
     def notify(self, msg):
-        logging.info(msg)
         if msg in self._notified:
             return
         self._notified.add(msg)
+        logging.info(msg)
         try:
             self.gcode.respond_info(msg)
         except Exception:
@@ -1507,8 +1542,12 @@ class Lightspeed(object):
 
     def _cmd_end(self, kind):
         if kind == 'homing':
-            self.g28_depth -= 1
+            self.g28_depth = max(0, self.g28_depth - 1)
             if not self.g28_depth:
+                # a failed G28 ("No trigger on x") never sends
+                # home_rails_end: nothing can still be homing once G28 ended
+                self.rails_depth = 0
+                self.homing_depth = 0
                 self.guard_kind = 'homing'
                 self.guard_until = self.reactor.monotonic() + GUARD_HOLD
             return
@@ -1587,6 +1626,7 @@ class Lightspeed(object):
 
     def _read(self, ref, eventtime):
         """Number behind '<object>[.<field>...]', or None."""
+        self._read_null = False
         res = self._resolve_ref(ref)
         if not res:
             return None
@@ -1605,6 +1645,8 @@ class Lightspeed(object):
                 v = v[int(f)]
             else:
                 return None
+        # a field that exists but is empty now (current_layer between prints)
+        self._read_null = v is None
         return engine._num(v)
 
     def _heat(self, eventtime):
@@ -1663,6 +1705,13 @@ class Lightspeed(object):
             return guard_state
         if pstate == 'paused':
             return 'paused'
+        if pstate == 'printing':
+            try:
+                used = float(ps.get('filament_used', 0.) or 0.)
+            except (TypeError, ValueError):
+                used = 0.
+            if used > 0.:
+                return 'printing'
         if heating:
             return 'heating'
         if pstate == 'printing':
@@ -1689,7 +1738,7 @@ class Lightspeed(object):
         ref, op, num = sc.arg
         v = self._read(ref, eventtime)
         if v is None:
-            if self._resolve_ref(ref):
+            if self._resolve_ref(ref) and not getattr(self, '_read_null', False):
                 self.notify("Lightspeed: scene '%s': '%s' is not a number on "
                             "this printer; its trigger stays off"
                             % (sc.name, ref))
@@ -2106,12 +2155,19 @@ class Lightspeed(object):
                 # config not yet) must not stop the rest, or the end of a
                 # test would leave strips stuck: run all, report the first
                 first = None
-                for item in web_request.get('actions', []):
+                items = web_request.get('actions', [])
+                for item in items if isinstance(items, list) else []:
                     try:
+                        if not isinstance(item, dict):
+                            raise self.ActionError("bad batch item")
                         self._web_item(item)
                     except self.ActionError as e:
                         if first is None:
                             first = e
+                    except Exception as e:
+                        logging.exception("lightspeed: batch item failed")
+                        if first is None:
+                            first = self.ActionError(str(e))
                 if first is not None:
                     raise first
             else:
@@ -2361,12 +2417,17 @@ class Lightspeed(object):
                 strip = s
         if strip is None:
             raise gcmd.error("Lightspeed: no strip '%s'" % (name,))
-        strip.brightness = gcmd.get_float('BRIGHTNESS', strip.brightness,
-                                          minval=0., maxval=1.)
+        b = gcmd.get_float('BRIGHTNESS', strip.brightness, minval=0., maxval=1.)
+        if not math.isfinite(b):
+            raise gcmd.error("Lightspeed: BRIGHTNESS must be 0..1")
+        strip.brightness = b
         self._kick()
 
     def cmd_BRIGHTNESS(self, gcmd):
-        self.brightness = gcmd.get_float('VALUE', minval=0., maxval=1.)
+        b = gcmd.get_float('VALUE', minval=0., maxval=1.)
+        if not math.isfinite(b):
+            raise gcmd.error("Lightspeed: VALUE must be 0..1")
+        self.brightness = b
         self._kick()
 
     def cmd_ENABLE(self, gcmd):
@@ -2391,7 +2452,10 @@ class Lightspeed(object):
 
     def _kick(self):
         for out in self.outputs:
-            out.next_due = 0.0
+            # an MCU output keeps its frame budget (its next_due is already
+            # the earliest allowed time); a network output goes at once
+            if not out.uses_mcu:
+                out.next_due = 0.0
             if isinstance(out, ChainOutput):
                 out.invalidate()
         if self.timer is not None:
