@@ -2102,26 +2102,33 @@ class Lightspeed(object):
         self._kick()
 
     def _do_scene(self, state, name, text):
-        items = self._scene_items(state)
         self._strip_named(name)
-        if not text:
+        if text:
+            try:
+                spec = engine.parse_spec(text)
+            except engine.SpecError as e:
+                raise self.ActionError(str(e))
+            # _scene_items creates missing states, which stops fallback.
+            self._scene_items(state)[name] = spec
+        else:
+            items = self._scene_items(state)
             items.pop(name, None)
             if not items and state in self.scenes:
                 del self.scenes[state]
-        else:
-            try:
-                items[name] = engine.parse_spec(text)
-            except engine.SpecError as e:
-                raise self.ActionError(str(e))
         self._kick()
+
+    def _web_brightness(self, value):
+        if not math.isfinite(value):
+            raise self.ActionError("brightness must be a finite number")
+        return max(0., min(1., value))
 
     def _do_strip(self, name, brightness):
         strip = self._strip_named(name, allow_all=False)
-        strip.brightness = max(0., min(1., brightness))
+        strip.brightness = self._web_brightness(brightness)
         self._kick()
 
     def _do_brightness(self, value):
-        self.brightness = max(0., min(1., value))
+        self.brightness = self._web_brightness(value)
         self._kick()
 
     def _web_cmd(self, web_request):

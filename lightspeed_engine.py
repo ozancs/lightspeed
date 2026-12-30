@@ -25,7 +25,7 @@
 import math
 import re
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 STATES = ('shutdown', 'error', 'homing', 'probing', 'paused', 'heating',
           'printing', 'complete', 'idle')
@@ -182,6 +182,8 @@ def parse_spec(text):
             try:
                 params[k] = float(v)
             except ValueError:
+                raise SpecError("%s must be a number, got %r" % (k, v))
+            if not math.isfinite(params[k]):
                 raise SpecError("%s must be a number, got %r" % (k, v))
             if params[k] < 0:
                 raise SpecError("%s must not be negative" % (k,))
